@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+set -u
+
+# =============================================================================
+# OpenManager PreToolUse Hook for Cline v3.36+
+#
+# 이 Hook은 다음 기능을 수행합니다:
+# 1. 위험 명령 차단 (om-block-dangerous-bash.sh 대체)
+# 2. 민감 파일 접근 차단 (om-protect-sensitive-files.sh 대체)
+#
+# Claude Code Hook과의 차이점:
+# - 위치: .claude/hooks/om/ → .cline/hooks/
+# - 파일명: 자유로운 이름 → 정확히 "PreToolUse", 확장자 없음
+# - 입력 JSON: Claude Code 전용 스키마 → Cline 전용 스키마
+# - 출력 JSON: permissionDecision → {"cancel": true/false}
+#
+# 적용 조건: macOS, Linux (WSL2 포함)
+# =============================================================================
+
+INPUT="$(timeout 10 cat)"
+
+# ---------------------------------------------------------------------------
+# Cline 입력 JSON 파싱
+# ---------------------------------------------------------------------------
+HOOK_NAME="$(printf '%s' "$INPUT" | jq -r '.hookName // ""' 2>/dev/null)"
+TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.tool // ""' 2>/dev/null)"
+COMMAND="$(printf '%s' "$INPUT" | jq -r '.input.command // ""' 2>/dev/null)"
+FILE_PATH="$(printf '%s' "$INPUT" | jq -r '.input.filePath // .input.path // ""' 2>/dev/null)"
+WORKSPACES="$(printf '%s' "$INPUT" | jq -r '.workspaceRoots[0] // ""' 2>/dev/null)"
+
+# PreToolUse 이벤트가 아니면 통과
+if [ "$HOOK_NAME" != "PreToolUse" ]; then
+  echo '{"cancel": false}'
+  exit 0
+fi
+
+# ===========================================================================
+# Part 1: Bash 명령 차단 (Dangerous Commands)
+# ===========================================================================
+block_dangerous_command() {
+  local reason="$1"
+  echo "{\"cancel\": true, \"errorMessage\": \"OpenManager Guardrail: ${reason}\"}"
+  exit 0
+}
+
+if [ "$TOOL_NAME" = "Bash" ] && [ -n "$COMMAND" ]; then
+  NORMALIZED_COMMAND="$(
+    printf '%s' "$COMMAND" \
+      | tr '\n' ' ' \
+      | sed -E 's/[[:space:]]+/ /g; s/^[[:space:]]+//; s/[[:space:]]+$//'
+  )"
+  LOWER_COMMAND="$(printf '%s' "$NORMALIZED_COMMAND" | tr '[:upper:]' '[:lower:]')"
+
+  # --dangerously-skip-permissions
+  if [[ "$LOWER_COMMAND" == *"--dangerously-skip-permissions"* ]]; then
+    block_dangerous_command "권한 우회 옵션(--dangerously-skip-permissions)은 사용할 수 없습니다."
+  fi
+
+  # sudo rm -rf
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])sudo[[:space:]]+rm[[:space:]]+(-[^[:space:]]*r[^[:space:]]*f|-[^[:space:]]*f[^[:space:]]*r)[[:space:]]+ ]]; then
+    block_dangerous_command "sudo rm -rf 계열 명령은 차단되었습니다."
+  fi
+
+  # rm -rf
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])rm[[:space:]]+(-[^[:space:]]*r[^[:space:]]*f|-[^[:space:]]*f[^[:space:]]*r)[[:space:]]+ ]]; then
+    block_dangerous_command "rm -rf 계열 명령은 차단되었습니다."
+  fi
+
+  # find -delete
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])find[[:space:]].*[[:space:]]-delete($|[[:space:];&|]) ]]; then
+    block_dangerous_command "find -delete 명령은 차단되었습니다."
+  fi
+
+  # git reset --hard
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])git[[:space:]]+reset[[:space:]]+--hard($|[[:space:]]) ]]; then
+    block_dangerous_command "git reset --hard 명령은 차단되었습니다."
+  fi
+
+  # git clean -fdx
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])git[[:space:]]+clean[[:space:]]+-fdx($|[[:space:]]) ]]; then
+    block_dangerous_command "git clean -fdx 명령은 차단되었습니다."
+  fi
+
+  # git push --force / -f
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])git[[:space:]]+push[[:space:]].*(--force|-f) ]]; then
+    block_dangerous_command "강제 Push 명령은 차단되었습니다."
+  fi
+
+  # chmod -R 777
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])chmod[[:space:]]+-r[[:space:]]+777[[:space:]]+ ]]; then
+    block_dangerous_command "chmod -R 777 명령은 차단되었습니다."
+  fi
+
+  # chown -R
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])chown[[:space:]]+-r[[:space:]]+ ]]; then
+    block_dangerous_command "chown -R 명령은 차단되었습니다."
+  fi
+
+  # mkfs
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])mkfs ]]; then
+    block_dangerous_command "파일시스템 초기화 명령은 차단되었습니다."
+  fi
+
+  # dd to /dev/
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])dd[[:space:]].*[[:space:]]of=/dev/ ]]; then
+    block_dangerous_command "블록 디바이스 대상 dd 명령은 차단되었습니다."
+  fi
+
+  # kubectl delete namespace|ns|all|crd|pv|pvc
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])kubectl[[:space:]]+delete[[:space:]]+(namespace|ns|all|crd|pv|pvc)($|[[:space:]]) ]]; then
+    block_dangerous_command "Kubernetes 광역 삭제 명령은 차단되었습니다."
+  fi
+
+  # kubectl delete --all
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])kubectl[[:space:]]+delete[[:space:]].*[[:space:]]--all($|[[:space:]]) ]]; then
+    block_dangerous_command "kubectl delete --all 명령은 차단되었습니다."
+  fi
+
+  # helm uninstall
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])helm[[:space:]]+uninstall($|[[:space:]]) ]]; then
+    block_dangerous_command "helm uninstall 명령은 차단되었습니다."
+  fi
+
+  # docker system prune
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])docker[[:space:]]+system[[:space:]]+prune ]]; then
+    block_dangerous_command "docker system prune 명령은 차단되었습니다."
+  fi
+
+  # docker volume prune|rm
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])docker[[:space:]]+volume[[:space:]]+(prune|rm) ]]; then
+    block_dangerous_command "docker volume 삭제 명령은 차단되었습니다."
+  fi
+
+  # shutdown|reboot|poweroff
+  if [[ "$LOWER_COMMAND" =~ (^|[[:space:];&|])(shutdown|reboot|poweroff)($|[[:space:]]) ]]; then
+    block_dangerous_command "시스템 종료 또는 재부팅 명령은 차단되었습니다."
+  fi
+fi
+
+# ===========================================================================
+# Part 2: 민감 파일 접근 차단 (Sensitive Files Protection)
+# ===========================================================================
+block_sensitive_access() {
+  local reason="$1"
+  echo "{\"cancel\": true, \"errorMessage\": \"OpenManager Guardrail: ${reason}\"}"
+  exit 0
+}
+
+# Read|Edit|Write 툴의 민감 파일 접근 차단
+if [ "$TOOL_NAME" = "Read" ] || [ "$TOOL_NAME" = "Edit" ] || [ "$TOOL_NAME" = "Write" ]; then
+  if [ -n "$FILE_PATH" ]; then
+    # 절대 경로로 정규화
+    ABS_PATH="$FILE_PATH"
+    if [[ "$ABS_PATH" != /* ]]; then
+      if [ -n "$WORKSPACES" ]; then
+        ABS_PATH="${WORKSPACES}/${ABS_PATH}"
+      else
+        ABS_PATH="${PWD}/${ABS_PATH}"
+      fi
+    fi
+    ABS_PATH="$(realpath -m "$ABS_PATH" 2>/dev/null || echo "$ABS_PATH")"
+
+    HOME_DIR="${HOME:-/home/user}"
+
+    # 민감 파일 패턴 매칭
+    case "$ABS_PATH" in
+      */.env|*/.env.*|*/.npmrc|*/.pypirc|*/.netrc|*/.docker/config.json)
+        block_sensitive_access "민감 파일 접근이 차단되었습니다: ${ABS_PATH}"
+        ;;
+      */kubeconfig|*/kubeconfig.*|*/credentials|*/credentials.*)
+        block_sensitive_access "인증 정보 파일 접근이 차단되었습니다: ${ABS_PATH}"
+        ;;
+      */id_rsa|*/id_rsa.pub|*/id_ed25519|*/id_ed25519.pub)
+        block_sensitive_access "SSH 키 파일 접근이 차단되었습니다: ${ABS_PATH}"
+        ;;
+      */.claude/settings.local.json)
+        block_sensitive_access "로컬 Claude 설정 파일 접근이 차단되었습니다: ${ABS_PATH}"
+        ;;
+    esac
+
+    # 홈 디렉토리 민감 경로
+    if [[ "$ABS_PATH" == "$HOME_DIR/.ssh/"* ]] || \
+       [[ "$ABS_PATH" == "$HOME_DIR/.aws/"* ]] || \
+       [[ "$ABS_PATH" == "$HOME_DIR/.kube/"* ]] || \
+       [[ "$ABS_PATH" == "$HOME_DIR/.claude.json" ]] || \
+       [[ "$ABS_PATH" == "$HOME_DIR/.claude/settings.json" ]]; then
+      block_sensitive_access "인증 정보 경로 접근이 차단되었습니다."
+    fi
+
+    # 인증서/키 파일 확장자
+    if [[ "$ABS_PATH" =~ \.(pem|key|p12|pfx|jks|keystore)$ ]]; then
+      block_sensitive_access "인증서/키 파일 접근이 차단되었습니다: ${ABS_PATH}"
+    fi
+  fi
+fi
+
+# 모든 검사 통과
+echo '{"cancel": false}'

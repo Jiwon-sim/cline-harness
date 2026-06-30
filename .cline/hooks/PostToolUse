@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -u
+
+# =============================================================================
+# OpenManager PostToolUse Hook for Cline v3.36+
+#
+# 이 Hook은 Tool 사용 감사 로그를 기록합니다 (om-log-tool-usage.sh 대체).
+#
+# Claude Code Hook과의 차이점:
+# - 위치: .claude/hooks/om/ → .cline/hooks/
+# - 파일명: 자유로운 이름 → 정확히 "PostToolUse", 확장자 없음
+# - 입력 JSON: Claude Code 전용 스키마 → Cline 전용 스키마
+# - Cline은 PostToolUseFailure가 없음 (PostToolUse에서 error 필드로 확인)
+# =============================================================================
+
+INPUT="$(timeout 10 cat)"
+
+# ---------------------------------------------------------------------------
+# Cline 입력 JSON 파싱
+# ---------------------------------------------------------------------------
+HOOK_NAME="$(printf '%s' "$INPUT" | jq -r '.hookName // ""' 2>/dev/null)"
+TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.tool // ""' 2>/dev/null)"
+TASK_ID="$(printf '%s' "$INPUT" | jq -r '.taskId // ""' 2>/dev/null)"
+WORKSPACES="$(printf '%s' "$INPUT" | jq -r '.workspaceRoots[0] // ""' 2>/dev/null)"
+
+# PostToolUse가 아니면 통과
+if [ "$HOOK_NAME" != "PostToolUse" ]; then
+  echo '{"cancel": false}'
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 로그 디렉토리 설정
+# ---------------------------------------------------------------------------
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/openmanager/cline"
+LOG_FILE="${STATE_DIR}/tool-usage.jsonl"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || { echo '{"cancel": false}'; exit 0; }
+
+# ---------------------------------------------------------------------------
+# 입력 데이터 추출
+# ---------------------------------------------------------------------------
+SESSION_ID="$(printf '%s' "$INPUT" | jq -r '.sessionId // ""' 2>/dev/null)"
+TOOL_USE_ID="$(printf '%s' "$INPUT" | jq -r '.toolUseId // ""' 2>/dev/null)"
+ERROR_VALUE="$(printf '%s' "$INPUT" | jq -r '.error // ""' 2>/dev/null)"
+DURATION_MS="$(printf '%s' "$INPUT" | jq -r '.durationMs // ""' 2>/dev/null)"
+
+# Tool별 입력 데이터
+COMMAND_VALUE="$(printf '%s' "$INPUT" | jq -r '.input.command // ""' 2>/dev/null)"
+FILE_PATH_VALUE="$(printf '%s' "$INPUT" | jq -r '.input.filePath // .input.path // ""' 2>/dev/null)"
+URL_VALUE="$(printf '%s' "$INPUT" | jq -r '.input.url // ""' 2>/dev/null)"
+
+# ---------------------------------------------------------------------------
+# 보안값 해싱 (로그에 민감 정보 미포함)
+# ---------------------------------------------------------------------------
+safe_hash() {
+  local raw_value="$1"
+  if [ -z "$raw_value" ]; then
+    printf '\n'
+    return 0
+  fi
+  printf '%s' "$raw_value" | sha256sum | awk '{print $1}'
+}
+
+command_family() {
+  local raw_command="$1"
+  if [ -z "$raw_command" ]; then
+    printf '\n'
+    return 0
+  fi
+  printf '%s' "$raw_command" \
+    | tr '\n' ' ' \
+    | awk '{print $1}' \
+    | sed -E 's/[^A-Za-z0-9_.:-]/_/g' \
+    | cut -c 1-80
+}
+
+path_class() {
+  local path_value="$1"
+  local home_dir="${HOME:-/home/user}"
+
+  if [ -z "$path_value" ]; then
+    printf 'none\n'
+    return 0
+  fi
+
+  case "$path_value" in
+    */.env|*/.env.*|*/.npmrc|*/.pypirc|*/.netrc|*/credentials|*/credentials.*|*/kubeconfig|*/kubeconfig.*|*/id_rsa|*/id_ed25519)
+      printf 'sensitive\n'
+      return 0
+      ;;
+  esac
+
+  if [[ "$path_value" == "$home_dir/.ssh/"* ]] || \
+     [[ "$path_value" == "$home_dir/.aws/"* ]] || \
+     [[ "$path_value" == "$home_dir/.kube/"* ]]; then
+    printf 'sensitive\n'
+    return 0
+  fi
+
+  if [[ "$path_value" =~ \.(pem|key|p12|pfx|jks|keystore)$ ]]; then
+    printf 'sensitive\n'
+    return 0
+  fi
+
+  printf 'normal\n'
+}
+
+url_host() {
+  local raw_url="$1"
+  if [ -z "$raw_url" ]; then
+    printf '\n'
+    return 0
+  fi
+  printf '%s' "$raw_url" \
+    | sed -E 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##' \
+    | cut -d '/' -f 1 \
+    | cut -d '@' -f 2 \
+    | cut -d ':' -f 1 \
+    | sed -E 's/[^A-Za-z0-9_.-]/_/g' \
+    | cut -c 1-120
+}
+
+# ---------------------------------------------------------------------------
+# 로그 레코드 생성
+# ---------------------------------------------------------------------------
+TS="$(date -Iseconds)"
+COMMAND_HASH="$(safe_hash "$COMMAND_VALUE")"
+COMMAND_FAMILY="$(command_family "$COMMAND_VALUE")"
+FILE_PATH_CLASS="$(path_class "$FILE_PATH_VALUE")"
+URL_HOST="$(url_host "$URL_VALUE")"
+
+jq -nc \
+  --arg ts "$TS" \
+  --arg hook "$HOOK_NAME" \
+  --arg tool "$TOOL_NAME" \
+  --arg tool_use_id "$TOOL_USE_ID" \
+  --arg session_id "$SESSION_ID" \
+  --arg task_id "$TASK_ID" \
+  --arg workspace "$WORKSPACES" \
+  --arg duration_ms "$DURATION_MS" \
+  --arg error_present "$([ -n "$ERROR_VALUE" ] && printf 'true' || printf 'false')" \
+  --arg error_msg "$ERROR_VALUE" \
+  --arg command_family "$COMMAND_FAMILY" \
+  --arg command_sha256 "$COMMAND_HASH" \
+  --arg file_path_class "$FILE_PATH_CLASS" \
+  --arg url_host "$URL_HOST" \
+  '{
+    ts: $ts,
+    hook: $hook,
+    tool: $tool,
+    tool_use_id: $tool_use_id,
+    session_id: $session_id,
+    task_id: $task_id,
+    workspace: $workspace,
+    duration_ms: $duration_ms,
+    error_present: ($error_present == "true"),
+    error_msg: $error_msg,
+    command_family: $command_family,
+    command_sha256: $command_sha256,
+    file_path_class: $file_path_class,
+    url_host: $url_host
+  }' >> "$LOG_FILE" 2>/dev/null || { echo '{"cancel": false}'; exit 0; }
+
+# 로그 파일 권한 설정 (소유자만 읽기 가능)
+chmod 600 "$LOG_FILE" 2>/dev/null || true
+
+# 항상 허용 (감사 로그는 차단하지 않음)
+echo '{"cancel": false}'
